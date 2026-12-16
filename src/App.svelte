@@ -32,6 +32,7 @@
 		targetX: number;
 		targetY: number;
 		correct: boolean;
+		deducted: boolean;
 		snappedX: number;
 		snappedY: number;
 	}
@@ -54,8 +55,8 @@
 	let gameMode = $state<GameMode>('independent');
 	let halfFrequency = $state<HalfFrequency>('rare');
 	let penaltySeconds = $state(1.0);
+	let deductPointOnMiss = $state(true);
 	let soundEnabled = $state(true);
-	let showHalfGrid = $state(true);
 	let team1Name = $state('Team Blau');
 	let team2Name = $state('Team Orange');
 
@@ -85,7 +86,6 @@
 	const UNIT = PLOT_SIZE / (MAX_COORD - MIN_COORD);
 
 	const INTEGER_TICKS = [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5];
-	const HALF_TICKS = [-4.5, -3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, 4.5];
 	const POINT_LABELS = 'ABCDEFGHKLMNPQRSTUVWXYZ';
 
 	let audioCtx: AudioContext | null = null;
@@ -367,6 +367,7 @@
 				targetX: target.x,
 				targetY: target.y,
 				correct: true,
+				deducted: false,
 				snappedX: target.x,
 				snappedY: target.y
 			};
@@ -396,6 +397,10 @@
 			}, 750);
 		} else {
 			playTone('miss');
+			const deducted = deductPointOnMiss && team.score > 0;
+			if (deducted) {
+				team.score -= 1;
+			}
 			const lockMs = Math.round(penaltySeconds * 1000);
 			if (lockMs > 0) {
 				team.lockedUntil = now + lockMs;
@@ -407,6 +412,7 @@
 				targetX: target.x,
 				targetY: target.y,
 				correct: false,
+				deducted,
 				snappedX,
 				snappedY
 			};
@@ -696,14 +702,17 @@
 					</div>
 				</div>
 
-				<!-- Hilfsgitter Option -->
-				<label class="flex items-center gap-2.5 text-sm text-slate-600 cursor-pointer">
+				<!-- Punktabzug Option -->
+				<label class="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 cursor-pointer hover:bg-slate-100/70 transition">
+					<div>
+						<div class="text-sm font-semibold text-slate-800">Punktabzug bei Fehlklick (−1 Punkt)</div>
+						<div class="text-xs text-slate-500">Zieht bei einem falsch gesetzten Punkt 1 Punkt ab (mindestens 0).</div>
+					</div>
 					<input
 						type="checkbox"
-						bind:checked={showHalfGrid}
-						class="h-4 w-4 rounded border-slate-300 accent-slate-900"
+						bind:checked={deductPointOnMiss}
+						class="h-5 w-5 rounded border-slate-300 accent-slate-900 shrink-0"
 					/>
-					<span>Feines Hilfsgitter bei 0,5-Schritten anzeigen</span>
 				</label>
 
 				<!-- Start-Button -->
@@ -814,6 +823,21 @@
 								onpointerdown={(e) => handleBoardPointerDown(idx, e)}
 							>
 								<defs>
+									<pattern
+										id="grid-paper-{idx}"
+										x={coordToSvgX(0)}
+										y={coordToSvgY(0)}
+										width={UNIT / 2}
+										height={UNIT / 2}
+										patternUnits="userSpaceOnUse"
+									>
+										<path
+											d="M {UNIT / 2} 0 L 0 0 0 {UNIT / 2}"
+											fill="none"
+											stroke="#cbd5e1"
+											stroke-width="1"
+										/>
+									</pattern>
 									<marker
 										id="arrow-x-{idx}"
 										viewBox="0 0 10 10"
@@ -838,61 +862,9 @@
 									</marker>
 								</defs>
 
-								<!-- Hintergrund -->
-								<rect
-									x={PAD}
-									y={PAD}
-									width={PLOT_SIZE}
-									height={PLOT_SIZE}
-									fill="#f8fafc"
-									rx="4"
-								/>
-
-								<!-- Feines 0,5-Hilfsgitter -->
-								{#if showHalfGrid && halfFrequency !== 'never'}
-									{#each HALF_TICKS as tick}
-										<line
-											x1={coordToSvgX(tick)}
-											y1={PAD}
-											x2={coordToSvgX(tick)}
-											y2={PAD + PLOT_SIZE}
-											stroke="#e2e8f0"
-											stroke-width="1"
-											stroke-dasharray="3 4"
-										/>
-										<line
-											x1={PAD}
-											y1={coordToSvgY(tick)}
-											x2={PAD + PLOT_SIZE}
-											y2={coordToSvgY(tick)}
-											stroke="#e2e8f0"
-											stroke-width="1"
-											stroke-dasharray="3 4"
-										/>
-									{/each}
-								{/if}
-
-								<!-- Hauptgitter -->
-								{#each INTEGER_TICKS as tick}
-									{#if tick !== 0}
-										<line
-											x1={coordToSvgX(tick)}
-											y1={PAD}
-											x2={coordToSvgX(tick)}
-											y2={PAD + PLOT_SIZE}
-											stroke="#cbd5e1"
-											stroke-width="1.25"
-										/>
-										<line
-											x1={PAD}
-											y1={coordToSvgY(tick)}
-											x2={PAD + PLOT_SIZE}
-											y2={coordToSvgY(tick)}
-											stroke="#cbd5e1"
-											stroke-width="1.25"
-										/>
-									{/if}
-								{/each}
+								<!-- Echtes Kästchenpapier über die gesamte Fläche (1 Kästchen = 0,5 Einheiten) -->
+								<rect x="0" y="0" width={SVG_SIZE} height={SVG_SIZE} fill="#ffffff" />
+								<rect x="0" y="0" width={SVG_SIZE} height={SVG_SIZE} fill="url(#grid-paper-{idx})" />
 
 								<!-- x-Achse -->
 								<line
@@ -1061,22 +1033,22 @@
 												stroke-linecap="round"
 											/>
 											<rect
-												x={Math.min(SVG_SIZE - 110, Math.max(10, fx - 50))}
+												x={Math.min(SVG_SIZE - 130, Math.max(10, fx - 60))}
 												y={fy > 70 ? fy - 42 : fy + 16}
-												width="100"
+												width={fb.deducted ? 124 : 100}
 												height="24"
 												rx="6"
 												fill="#dc2626"
 											/>
 											<text
-												x={Math.min(SVG_SIZE - 60, Math.max(60, fx))}
+												x={Math.min(SVG_SIZE - 130, Math.max(10, fx - 60)) + (fb.deducted ? 62 : 50)}
 												y={fy > 70 ? fy - 26 : fy + 32}
 												text-anchor="middle"
 												fill="#ffffff"
 												font-size="13"
 												font-weight="700"
 											>
-												({formatCoord(fb.snappedX)} | {formatCoord(fb.snappedY)})
+												({formatCoord(fb.snappedX)} | {formatCoord(fb.snappedY)}){fb.deducted ? ' −1' : ''}
 											</text>
 										</g>
 									{/if}
