@@ -64,7 +64,8 @@
 	let phase = $state<GamePhase>('setup');
 	let countdownValue = $state(3);
 	let winner = $state<0 | 1 | null>(null);
-	let pointSequence = $state<CoordPoint[]>([]);
+	let sharedSequence = $state<CoordPoint[]>([]);
+	let teamSequences = $state<[CoordPoint[], CoordPoint[]]>([[], []]);
 	let sharedIndex = $state(0);
 	let nowMs = $state(Date.now());
 	let isFullscreen = $state(false);
@@ -126,17 +127,27 @@
 	}
 
 	function getCurrentPoint(teamIdx: 0 | 1): CoordPoint | null {
-		const idx = gameMode === 'shared' ? sharedIndex : teams[teamIdx].queueIndex;
-		if (idx >= pointSequence.length) {
-			extendPointSequence(25);
+		if (gameMode === 'shared') {
+			if (sharedIndex >= sharedSequence.length) {
+				extendSharedSequence(25);
+			}
+			return sharedSequence[sharedIndex] ?? null;
 		}
-		return pointSequence[idx] ?? null;
+		const idx = teams[teamIdx].queueIndex;
+		if (idx >= teamSequences[teamIdx].length) {
+			extendTeamSequences(25);
+		}
+		return teamSequences[teamIdx][idx] ?? null;
 	}
 
-	function generateRandomPoint(prev: CoordPoint | null, index: number): CoordPoint {
+	function generateRandomPoint(
+		prev: CoordPoint | null,
+		index: number,
+		avoid: CoordPoint | null = null
+	): CoordPoint {
 		const halfProb = halfFrequency === 'never' ? 0 : halfFrequency === 'rare' ? 0.18 : 0.48;
 
-		for (let tries = 0; tries < 50; tries++) {
+		for (let tries = 0; tries < 60; tries++) {
 			const useHalf = Math.random() < halfProb;
 			let x: number;
 			let y: number;
@@ -162,6 +173,7 @@
 			}
 
 			if (prev && prev.x === x && prev.y === y) continue;
+			if (avoid && avoid.x === x && avoid.y === y) continue;
 			if (x === 0 && y === 0 && Math.random() < 0.7) continue;
 
 			const label = POINT_LABELS[index % POINT_LABELS.length];
@@ -171,13 +183,28 @@
 		return { x: 2, y: -3, label: POINT_LABELS[index % POINT_LABELS.length] };
 	}
 
-	function extendPointSequence(count: number) {
-		const next = [...pointSequence];
+	function extendSharedSequence(count: number) {
+		const next = [...sharedSequence];
 		for (let i = 0; i < count; i++) {
 			const prev = next.length > 0 ? next[next.length - 1] : null;
 			next.push(generateRandomPoint(prev, next.length));
 		}
-		pointSequence = next;
+		sharedSequence = next;
+	}
+
+	function extendTeamSequences(count: number) {
+		const seq0 = [...teamSequences[0]];
+		const seq1 = [...teamSequences[1]];
+		for (let i = 0; i < count; i++) {
+			const prev0 = seq0.length > 0 ? seq0[seq0.length - 1] : null;
+			const p0 = generateRandomPoint(prev0, seq0.length);
+			seq0.push(p0);
+
+			const prev1 = seq1.length > 0 ? seq1[seq1.length - 1] : null;
+			const p1 = generateRandomPoint(prev1, seq1.length, p0);
+			seq1.push(p1);
+		}
+		teamSequences = [seq0, seq1];
 	}
 
 	function playTone(type: 'hit' | 'miss' | 'tick' | 'go' | 'win') {
@@ -271,8 +298,11 @@
 		}
 		winner = null;
 		sharedIndex = 0;
-		pointSequence = [];
-		extendPointSequence(Math.max(targetScore * 2 + 10, 40));
+		sharedSequence = [];
+		teamSequences = [[], []];
+		const initialCount = Math.max(targetScore * 2 + 10, 40);
+		extendSharedSequence(initialCount);
+		extendTeamSequences(initialCount);
 
 		teams = [
 			createEmptyTeam(team1Name.trim() || 'Team Blau'),
@@ -632,7 +662,7 @@
 							<div>
 								<div class="font-semibold text-sm text-slate-900">Eigenes Tempo (Multi-Touch)</div>
 								<div class="text-xs text-slate-500 mt-0.5">
-									Jedes Team klickt seine eigene Punktreihe durch. Gleiche Aufgabenfolge für beide!
+									Jedes Team bekommt eigene, unterschiedliche Punkte – kein Abgucken möglich!
 								</div>
 							</div>
 						</button>
