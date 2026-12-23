@@ -1,597 +1,314 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import {
+		Calculator,
+		ChevronRight,
+		Crosshair,
+		Divide,
+		Flag,
 		Maximize2,
 		Minimize2,
+		MoveHorizontal,
 		Play,
 		RotateCcw,
 		Settings2,
 		Trophy,
+		Users,
 		Volume2,
 		VolumeX,
-		Zap,
-		Users,
-		Check,
-		X
+		Zap
 	} from '@lucide/svelte';
+	import QuizRound from './QuizRound.svelte';
+	import Snow from './Snow.svelte';
+	import TapRound from './TapRound.svelte';
+	import { playTone, setSoundEnabled } from './lib/sound';
+	import {
+		TEAM_THEMES,
+		type GameSettings,
+		type HalfFrequency,
+		type RoundKind,
+		type RoundResult,
+		type TeamIdx
+	} from './lib/types';
 
-	type GamePhase = 'setup' | 'countdown' | 'playing' | 'finished';
-	type GameMode = 'independent' | 'shared';
-	type HalfFrequency = 'rare' | 'never' | 'often';
+	type Phase = 'setup' | 'intro' | 'countdown' | 'playing' | 'roundEnd' | 'final';
 
-	interface CoordPoint {
-		x: number;
-		y: number;
-		label: string;
-	}
-
-	interface ClickFeedback {
-		id: number;
-		x: number;
-		y: number;
-		targetX: number;
-		targetY: number;
-		correct: boolean;
-		deducted: boolean;
-		snappedX: number;
-		snappedY: number;
-	}
-
-	interface TeamState {
-		name: string;
-		score: number;
-		attempts: number;
-		hits: number;
-		queueIndex: number;
-		lockedUntil: number;
-		feedback: ClickFeedback | null;
-		recentHits: Array<{ x: number; y: number; id: number }>;
-		lastPointTime: number;
-		totalHitTimeMs: number;
-	}
+	const ROUNDS: Array<{ kind: RoundKind; title: string; icon: typeof Zap; rules: string[] }> = [
+		{
+			kind: 'coord',
+			title: 'Koordinaten tippen',
+			icon: Crosshair,
+			rules: ['Findet den gesuchten Punkt im Koordinatensystem und tippt ihn an.']
+		},
+		{
+			kind: 'line',
+			title: 'Zahlengerade',
+			icon: MoveHorizontal,
+			rules: [
+				'Tippt die gesuchte Zahl auf der Zahlengeraden an.',
+				'Achtung: Die Schritte werden größer – von 1er- bis zu 100er-Schritten!'
+			]
+		},
+		{
+			kind: 'arithmetic',
+			title: 'Kopfrechnen',
+			icon: Calculator,
+			rules: [
+				'Beide Teams bekommen dieselbe Aufgabe mit vier Antworten.',
+				'Die erste richtige Antwort holt den Punkt.',
+				'Wer falsch liegt, muss warten – das andere Team darf noch antworten. Keine Minuspunkte!'
+			]
+		},
+		{
+			kind: 'divisibility',
+			title: 'Teilbarkeit',
+			icon: Divide,
+			rules: [
+				'Findet die teilbare Zahl oder gebt selbst eine passende vierstellige Zahl ein.',
+				'Die erste richtige Antwort holt den Punkt.',
+				'Wer falsch liegt, muss warten – das andere Team darf noch antworten. Keine Minuspunkte!'
+			]
+		}
+	];
+	const TEAM_INDICES: TeamIdx[] = [0, 1];
 
 	// Einstellungen
-	let targetScore = $state(10);
-	let gameMode = $state<GameMode>('independent');
-	let halfFrequency = $state<HalfFrequency>('rare');
-	let penaltySeconds = $state(1.0);
-	let deductPointOnMiss = $state(true);
+	let settings = $state<GameSettings>({
+		targetScore: 20,
+		gameMode: 'independent',
+		halfFrequency: 'rare',
+		penaltySeconds: 1,
+		deductPointOnMiss: true
+	});
+	let selected = $state([true, true, true, true]);
 	let soundEnabled = $state(true);
 	let team1Name = $state('Team Blau');
 	let team2Name = $state('Team Orange');
 
-	// Spielzustand
-	let phase = $state<GamePhase>('setup');
+	// Wettkampfzustand
+	let phase = $state<Phase>('setup');
+	let roundPos = $state(0);
+	let results = $state<RoundResult[]>([]);
 	let countdownValue = $state(3);
-	let winner = $state<0 | 1 | null>(null);
-	let sharedSequence = $state<CoordPoint[]>([]);
-	let teamSequences = $state<[CoordPoint[], CoordPoint[]]>([[], []]);
-	let sharedIndex = $state(0);
-	let nowMs = $state(Date.now());
+	let activeRound = $state<{ endRound: () => void } | null>(null);
 	let isFullscreen = $state(false);
 	let containerEl = $state<HTMLDivElement | null>(null);
+	let countdownTimer: ReturnType<typeof setInterval> | undefined;
 
-	let feedbackCounter = 0;
-
-	let teams = $state<[TeamState, TeamState]>([
-		createEmptyTeam('Team Blau'),
-		createEmptyTeam('Team Orange')
+	const playlist = $derived(ROUNDS.filter((_, i) => selected[i]));
+	const round = $derived(playlist[roundPos]);
+	const isLastRound = $derived(roundPos === playlist.length - 1);
+	const teamNames = $derived<[string, string]>([
+		team1Name.trim() || 'Team Blau',
+		team2Name.trim() || 'Team Orange'
 	]);
+	const totals = $derived(TEAM_INDICES.map((i) => results.reduce((sum, r) => sum + r.scores[i], 0)));
+	const roundActive = $derived(phase === 'countdown' || phase === 'playing');
 
-	// SVG-Geometrie für Koordinatensystem -5 bis +5
-	const MIN_COORD = -5;
-	const MAX_COORD = 5;
-	const SVG_SIZE = 560;
-	const PAD = 44;
-	const PLOT_SIZE = SVG_SIZE - 2 * PAD;
-	const UNIT = PLOT_SIZE / (MAX_COORD - MIN_COORD);
+	$effect(() => setSoundEnabled(soundEnabled));
 
-	const INTEGER_TICKS = [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5];
-	const POINT_LABELS = 'ABCDEFGHKLMNPQRSTUVWXYZ';
+	const leader = (scores: number[]): TeamIdx | null =>
+		scores[0] === scores[1] ? null : scores[0] > scores[1] ? 0 : 1;
 
-	let audioCtx: AudioContext | null = null;
-
-	function createEmptyTeam(name: string): TeamState {
-		return {
-			name,
-			score: 0,
-			attempts: 0,
-			hits: 0,
-			queueIndex: 0,
-			lockedUntil: 0,
-			feedback: null,
-			recentHits: [],
-			lastPointTime: 0,
-			totalHitTimeMs: 0
-		};
+	function toggleRound(i: number) {
+		// Mindestens eine Runde bleibt ausgewählt
+		if (selected[i] && playlist.length === 1) return;
+		selected[i] = !selected[i];
 	}
 
-	function coordToSvgX(x: number): number {
-		return PAD + (x - MIN_COORD) * UNIT;
+	function startMatch() {
+		results = [];
+		roundPos = 0;
+		phase = 'intro';
 	}
 
-	function coordToSvgY(y: number): number {
-		return PAD + (MAX_COORD - y) * UNIT;
-	}
-
-	function formatCoord(val: number): string {
-		const isNeg = val < 0;
-		const absStr = Number.isInteger(val)
-			? String(Math.abs(val))
-			: Math.abs(val).toFixed(1).replace('.', ',');
-		return isNeg ? `−${absStr}` : absStr;
-	}
-
-	function formatPoint(p: CoordPoint): string {
-		return `${p.label}(${formatCoord(p.x)} | ${formatCoord(p.y)})`;
-	}
-
-	function getCurrentPoint(teamIdx: 0 | 1): CoordPoint | null {
-		if (gameMode === 'shared') {
-			if (sharedIndex >= sharedSequence.length) {
-				extendSharedSequence(25);
-			}
-			return sharedSequence[sharedIndex] ?? null;
-		}
-		const idx = teams[teamIdx].queueIndex;
-		if (idx >= teamSequences[teamIdx].length) {
-			extendTeamSequences(25);
-		}
-		return teamSequences[teamIdx][idx] ?? null;
-	}
-
-	function generateRandomPoint(
-		prev: CoordPoint | null,
-		index: number,
-		avoid: CoordPoint | null = null
-	): CoordPoint {
-		const halfProb = halfFrequency === 'never' ? 0 : halfFrequency === 'rare' ? 0.18 : 0.48;
-
-		for (let tries = 0; tries < 60; tries++) {
-			const useHalf = Math.random() < halfProb;
-			let x: number;
-			let y: number;
-
-			if (!useHalf) {
-				x = Math.floor(Math.random() * 11) - 5;
-				y = Math.floor(Math.random() * 11) - 5;
-			} else {
-				const mode = Math.random();
-				const randomHalf = () => Math.floor(Math.random() * 10) - 5 + 0.5;
-				const randomInt = () => Math.floor(Math.random() * 11) - 5;
-
-				if (mode < 0.42) {
-					x = randomHalf();
-					y = randomInt();
-				} else if (mode < 0.84) {
-					x = randomInt();
-					y = randomHalf();
-				} else {
-					x = randomHalf();
-					y = randomHalf();
-				}
-			}
-
-			if (prev && prev.x === x && prev.y === y) continue;
-			if (avoid && avoid.x === x && avoid.y === y) continue;
-			if (x === 0 && y === 0 && Math.random() < 0.7) continue;
-
-			const label = POINT_LABELS[index % POINT_LABELS.length];
-			return { x, y, label };
-		}
-
-		return { x: 2, y: -3, label: POINT_LABELS[index % POINT_LABELS.length] };
-	}
-
-	function extendSharedSequence(count: number) {
-		const next = [...sharedSequence];
-		for (let i = 0; i < count; i++) {
-			const prev = next.length > 0 ? next[next.length - 1] : null;
-			next.push(generateRandomPoint(prev, next.length));
-		}
-		sharedSequence = next;
-	}
-
-	function extendTeamSequences(count: number) {
-		const seq0 = [...teamSequences[0]];
-		const seq1 = [...teamSequences[1]];
-		for (let i = 0; i < count; i++) {
-			const prev0 = seq0.length > 0 ? seq0[seq0.length - 1] : null;
-			const p0 = generateRandomPoint(prev0, seq0.length);
-			seq0.push(p0);
-
-			const prev1 = seq1.length > 0 ? seq1[seq1.length - 1] : null;
-			const p1 = generateRandomPoint(prev1, seq1.length, p0);
-			seq1.push(p1);
-		}
-		teamSequences = [seq0, seq1];
-	}
-
-	function playTone(type: 'hit' | 'miss' | 'tick' | 'go' | 'win') {
-		if (!soundEnabled || typeof window === 'undefined') return;
-		try {
-			if (!audioCtx) {
-				const AudioContextCtor =
-					window.AudioContext ||
-					(window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-				if (!AudioContextCtor) return;
-				audioCtx = new AudioContextCtor();
-			}
-			if (audioCtx.state === 'suspended') {
-				audioCtx.resume();
-			}
-			const t = audioCtx.currentTime;
-
-			if (type === 'hit') {
-				const osc = audioCtx.createOscillator();
-				const gain = audioCtx.createGain();
-				osc.type = 'triangle';
-				osc.frequency.setValueAtTime(523.25, t);
-				osc.frequency.exponentialRampToValueAtTime(783.99, t + 0.11);
-				gain.gain.setValueAtTime(0.16, t);
-				gain.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
-				osc.connect(gain);
-				gain.connect(audioCtx.destination);
-				osc.start(t);
-				osc.stop(t + 0.23);
-			} else if (type === 'miss') {
-				const osc = audioCtx.createOscillator();
-				const gain = audioCtx.createGain();
-				osc.type = 'sawtooth';
-				osc.frequency.setValueAtTime(210, t);
-				osc.frequency.exponentialRampToValueAtTime(140, t + 0.16);
-				gain.gain.setValueAtTime(0.11, t);
-				gain.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
-				osc.connect(gain);
-				gain.connect(audioCtx.destination);
-				osc.start(t);
-				osc.stop(t + 0.21);
-			} else if (type === 'tick') {
-				const osc = audioCtx.createOscillator();
-				const gain = audioCtx.createGain();
-				osc.type = 'sine';
-				osc.frequency.setValueAtTime(440, t);
-				gain.gain.setValueAtTime(0.1, t);
-				gain.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
-				osc.connect(gain);
-				gain.connect(audioCtx.destination);
-				osc.start(t);
-				osc.stop(t + 0.13);
-			} else if (type === 'go') {
-				const osc = audioCtx.createOscillator();
-				const gain = audioCtx.createGain();
-				osc.type = 'triangle';
-				osc.frequency.setValueAtTime(880, t);
-				gain.gain.setValueAtTime(0.16, t);
-				gain.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
-				osc.connect(gain);
-				gain.connect(audioCtx.destination);
-				osc.start(t);
-				osc.stop(t + 0.3);
-			} else if (type === 'win') {
-				const notes = [523.25, 659.25, 783.99, 1046.5];
-				notes.forEach((freq, i) => {
-					if (!audioCtx) return;
-					const osc = audioCtx.createOscillator();
-					const gain = audioCtx.createGain();
-					osc.type = 'triangle';
-					osc.frequency.setValueAtTime(freq, t + i * 0.1);
-					gain.gain.setValueAtTime(0.15, t + i * 0.1);
-					gain.gain.exponentialRampToValueAtTime(0.001, t + i * 0.1 + 0.35);
-					osc.connect(gain);
-					gain.connect(audioCtx.destination);
-					osc.start(t + i * 0.1);
-					osc.stop(t + i * 0.1 + 0.36);
-				});
-			}
-		} catch {
-			// Audio optional
-		}
-	}
-
-	let countdownTimer: ReturnType<typeof setInterval> | null = null;
-
-	function startGame() {
-		if (countdownTimer) {
-			clearInterval(countdownTimer);
-			countdownTimer = null;
-		}
-		winner = null;
-		sharedIndex = 0;
-		sharedSequence = [];
-		teamSequences = [[], []];
-		const initialCount = Math.max(targetScore * 2 + 10, 40);
-		extendSharedSequence(initialCount);
-		extendTeamSequences(initialCount);
-
-		teams = [
-			createEmptyTeam(team1Name.trim() || 'Team Blau'),
-			createEmptyTeam(team2Name.trim() || 'Team Orange')
-		];
-
+	function startRound() {
+		clearInterval(countdownTimer);
 		phase = 'countdown';
 		countdownValue = 3;
 		playTone('tick');
-
 		countdownTimer = setInterval(() => {
 			if (countdownValue > 1) {
 				countdownValue -= 1;
 				playTone('tick');
 			} else {
-				if (countdownTimer) {
-					clearInterval(countdownTimer);
-					countdownTimer = null;
-				}
-				const startTime = Date.now();
-				teams[0].lastPointTime = startTime;
-				teams[1].lastPointTime = startTime;
+				clearInterval(countdownTimer);
 				phase = 'playing';
 				playTone('go');
 			}
 		}, 750);
 	}
 
-	function backToSetup() {
-		if (countdownTimer) {
-			clearInterval(countdownTimer);
-			countdownTimer = null;
-		}
-		phase = 'setup';
-		winner = null;
+	function finishRound(result: RoundResult) {
+		results = [...results, result];
+		phase = 'roundEnd';
+		playTone('win');
 	}
 
-	function handleBoardPointerDown(teamIdx: 0 | 1, event: PointerEvent) {
-		if (phase !== 'playing') return;
-
-		const team = teams[teamIdx];
-		const now = Date.now();
-		if (now < team.lockedUntil) return;
-
-		const svg = event.currentTarget as SVGSVGElement;
-		const rect = svg.getBoundingClientRect();
-		if (rect.width === 0 || rect.height === 0) return;
-
-		const svgX = ((event.clientX - rect.left) / rect.width) * SVG_SIZE;
-		const svgY = ((event.clientY - rect.top) / rect.height) * SVG_SIZE;
-
-		const mathX = MIN_COORD + (svgX - PAD) / UNIT;
-		const mathY = MAX_COORD - (svgY - PAD) / UNIT;
-
-		if (
-			mathX < MIN_COORD - 0.6 ||
-			mathX > MAX_COORD + 0.6 ||
-			mathY < MIN_COORD - 0.6 ||
-			mathY > MAX_COORD + 0.6
-		) {
-			return;
-		}
-
-		const target = getCurrentPoint(teamIdx);
-		if (!target) return;
-
-		const snappedX = Math.max(MIN_COORD, Math.min(MAX_COORD, Math.round(mathX * 2) / 2));
-		const snappedY = Math.max(MIN_COORD, Math.min(MAX_COORD, Math.round(mathY * 2) / 2));
-
-		const dist = Math.hypot(mathX - target.x, mathY - target.y);
-		const targetHasHalf = !Number.isInteger(target.x) || !Number.isInteger(target.y);
-		const tolerance = targetHasHalf ? 0.36 : 0.42;
-		const isCorrect =
-			dist <= tolerance &&
-			(targetHasHalf
-				? snappedX === target.x && snappedY === target.y
-				: Math.round(mathX) === target.x && Math.round(mathY) === target.y);
-
-		team.attempts += 1;
-		const fbId = ++feedbackCounter;
-
-		if (isCorrect) {
-			team.hits += 1;
-			team.score += 1;
-			team.totalHitTimeMs += Math.max(0, now - team.lastPointTime);
-			team.lastPointTime = now;
-
-			team.feedback = {
-				id: fbId,
-				x: target.x,
-				y: target.y,
-				targetX: target.x,
-				targetY: target.y,
-				correct: true,
-				deducted: false,
-				snappedX: target.x,
-				snappedY: target.y
-			};
-			team.recentHits = [...team.recentHits.slice(-4), { x: target.x, y: target.y, id: fbId }];
-
-			if (team.score >= targetScore) {
-				winner = teamIdx;
-				phase = 'finished';
-				playTone('win');
-				return;
-			}
-
-			playTone('hit');
-
-			if (gameMode === 'shared') {
-				sharedIndex += 1;
-				teams[0].lastPointTime = now;
-				teams[1].lastPointTime = now;
-			} else {
-				team.queueIndex += 1;
-			}
-
-			setTimeout(() => {
-				if (teams[teamIdx].feedback?.id === fbId) {
-					teams[teamIdx].feedback = null;
-				}
-			}, 750);
+	function nextStep() {
+		if (isLastRound) {
+			phase = 'final';
+			playTone('win');
 		} else {
-			playTone('miss');
-			const deducted = deductPointOnMiss && team.score > 0;
-			if (deducted) {
-				team.score -= 1;
-			}
-			const lockMs = Math.round(penaltySeconds * 1000);
-			if (lockMs > 0) {
-				team.lockedUntil = now + lockMs;
-			}
-			team.feedback = {
-				id: fbId,
-				x: Math.max(MIN_COORD, Math.min(MAX_COORD, mathX)),
-				y: Math.max(MIN_COORD, Math.min(MAX_COORD, mathY)),
-				targetX: target.x,
-				targetY: target.y,
-				correct: false,
-				deducted,
-				snappedX,
-				snappedY
-			};
+			roundPos += 1;
+			phase = 'intro';
+		}
+	}
 
-			setTimeout(() => {
-				if (teams[teamIdx].feedback?.id === fbId) {
-					teams[teamIdx].feedback = null;
-				}
-			}, Math.max(850, lockMs));
+	function backToSetup() {
+		clearInterval(countdownTimer);
+		phase = 'setup';
+	}
+
+	// Kopfzeilen-Knöpfe brauchen einen zweiten Tipp, damit niemand versehentlich den Wettkampf abbricht
+	let armed = $state<string | null>(null);
+	let armTimer: ReturnType<typeof setTimeout> | undefined;
+	function confirmTap(id: string, action: () => void) {
+		clearTimeout(armTimer);
+		if (armed === id) {
+			armed = null;
+			action();
+		} else {
+			armed = id;
+			armTimer = setTimeout(() => (armed = null), 3000);
 		}
 	}
 
 	async function toggleFullscreen() {
-		if (typeof document === 'undefined' || !containerEl) return;
 		try {
-			if (!document.fullscreenElement) {
-				await containerEl.requestFullscreen();
-			} else {
-				await document.exitFullscreen();
-			}
+			if (document.fullscreenElement) await document.exitFullscreen();
+			else await containerEl?.requestFullscreen();
 		} catch {
-			// Fullscreen ggf. vom Browser blockiert
+			// Vollbild ggf. vom Browser blockiert
 		}
 	}
 
-	function accuracy(team: TeamState): number {
-		if (team.attempts === 0) return 100;
-		return Math.round((team.hits / team.attempts) * 100);
-	}
-
-	function avgSeconds(team: TeamState): string {
-		if (team.hits === 0) return '–';
-		return (team.totalHitTimeMs / team.hits / 1000).toFixed(1).replace('.', ',') + ' s';
-	}
-
 	onMount(() => {
-		const interval = setInterval(() => {
-			nowMs = Date.now();
-		}, 100);
-
-		const onFsChange = () => {
-			isFullscreen = Boolean(document.fullscreenElement);
-		};
+		const onFsChange = () => (isFullscreen = Boolean(document.fullscreenElement));
 		document.addEventListener('fullscreenchange', onFsChange);
-
 		return () => {
-			clearInterval(interval);
-			if (countdownTimer) clearInterval(countdownTimer);
+			clearInterval(countdownTimer);
+			clearTimeout(armTimer);
 			document.removeEventListener('fullscreenchange', onFsChange);
 		};
 	});
 
-	const teamThemes = [
-		{
-			accent: '#2563eb',
-			borderClass: 'border-blue-500/40',
-			headerBg: 'bg-blue-600 text-white',
-			badgeBg: 'bg-blue-50 border-blue-200',
-			textAccent: 'text-blue-700',
-			progressBg: 'bg-blue-600'
-		},
-		{
-			accent: '#ea580c',
-			borderClass: 'border-orange-500/40',
-			headerBg: 'bg-orange-600 text-white',
-			badgeBg: 'bg-orange-50 border-orange-200',
-			textAccent: 'text-orange-700',
-			progressBg: 'bg-orange-600'
-		}
-	] as const;
+	const headerButton =
+		'inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-semibold transition cursor-pointer';
+	const primaryButton =
+		'w-full h-14 inline-flex items-center justify-center gap-2.5 rounded-xl bg-slate-900 text-white text-lg font-bold shadow-md hover:bg-slate-800 active:scale-[0.99] transition cursor-pointer';
 </script>
+
+{#snippet confirmButton(id: string, label: string, Icon: typeof Zap, action: () => void)}
+	<button
+		type="button"
+		aria-label={label}
+		onclick={() => confirmTap(id, action)}
+		class="{headerButton} {armed === id
+			? 'border-red-600 bg-red-600 text-white'
+			: 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'}"
+	>
+		<Icon class="h-4 w-4" />
+		<span class="hidden md:inline">{armed === id ? 'Nochmal tippen' : label}</span>
+	</button>
+{/snippet}
+
+{#snippet scoreTable()}
+	<table class="w-full text-base sm:text-lg tabular-nums">
+		<thead>
+			<tr class="border-b-2 border-slate-200">
+				<th class="py-2 text-left text-sm font-semibold text-slate-500">Runde</th>
+				{#each TEAM_INDICES as i}
+					<th class="py-2 px-2 text-right font-bold {TEAM_THEMES[i].textAccent}">{teamNames[i]}</th>
+				{/each}
+			</tr>
+		</thead>
+		<tbody>
+			{#each playlist as r, n}
+				<tr class="border-b border-slate-100 {results[n] ? '' : 'text-slate-400'}">
+					<td class="py-1.5 text-left">{n + 1}. {r.title}</td>
+					{#each TEAM_INDICES as i}
+						<td class="py-1.5 px-2 text-right {results[n] && leader(results[n].scores) === i ? 'font-black' : ''}">
+							{results[n]?.scores[i] ?? '–'}
+						</td>
+					{/each}
+				</tr>
+			{/each}
+		</tbody>
+		<tfoot>
+			<tr class="border-t-2 border-slate-300 text-2xl font-black">
+				<td class="py-2 text-left">Gesamt</td>
+				{#each TEAM_INDICES as i}
+					<td data-testid="total-{i}" class="py-2 px-2 text-right {TEAM_THEMES[i].textAccent}">{totals[i]}</td>
+				{/each}
+			</tr>
+		</tfoot>
+	</table>
+{/snippet}
 
 <div
 	bind:this={containerEl}
-	class="flex flex-col w-full h-screen overflow-hidden bg-slate-50 text-slate-900 select-none p-3 sm:p-4"
+	class="relative flex flex-col w-full h-screen overflow-hidden bg-slate-50 text-slate-900 select-none p-3 sm:p-4"
 >
 	<!-- Obere Steuerungsleiste -->
 	<header class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200 shrink-0">
-		<div class="flex items-center gap-2 sm:gap-3">
-			<span class="font-extrabold text-lg sm:text-xl tracking-tight text-slate-900">
-				Koordinatensystem-Duell
-			</span>
-			{#if phase === 'playing' || phase === 'countdown'}
-				<span class="hidden md:inline-flex items-center rounded-full bg-slate-200/80 px-2.5 py-0.5 text-xs font-semibold text-slate-600">
-					Ziel: {targetScore} Punkte · {gameMode === 'independent' ? 'Eigenes Tempo' : 'Gemeinsamer Punkt'}
+		<div class="flex items-center gap-3">
+			<span class="font-extrabold text-lg sm:text-xl tracking-tight">Weihnachts-Duell</span>
+			{#if phase !== 'setup' && phase !== 'final'}
+				<span class="hidden md:inline text-sm font-semibold text-slate-600">
+					Runde {roundPos + 1} von {playlist.length}: {round.title}
 				</span>
 			{/if}
 		</div>
 
-		<div class="flex items-center gap-1.5 sm:gap-2">
-			{#if phase === 'playing' || phase === 'countdown' || phase === 'finished'}
-				<button
-					type="button"
-					onclick={startGame}
-					class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
-				>
-					<RotateCcw class="h-4 w-4" />
-					<span class="hidden sm:inline">Neustart</span>
-				</button>
-				<button
-					type="button"
-					onclick={backToSetup}
-					class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
-				>
-					<Settings2 class="h-4 w-4" />
-					<span class="hidden sm:inline">Einstellungen</span>
-				</button>
-			{/if}
+		{#if phase !== 'setup' && phase !== 'final'}
+			<div class="flex items-center gap-2 text-sm sm:text-base font-bold tabular-nums" aria-label="Gesamtstand">
+				<span class="text-slate-500 font-semibold">Gesamt</span>
+				<span class="rounded-lg px-2.5 py-0.5 {TEAM_THEMES[0].headerBg}">{totals[0]}</span>
+				<span>:</span>
+				<span class="rounded-lg px-2.5 py-0.5 {TEAM_THEMES[1].headerBg}">{totals[1]}</span>
+			</div>
+		{/if}
 
+		<div class="flex items-center gap-1.5 sm:gap-2">
+			{#if phase === 'playing'}
+				{@render confirmButton('end', 'Runde beenden', Flag, () => activeRound?.endRound())}
+			{/if}
+			{#if roundActive}
+				{@render confirmButton('restart', 'Runde neu', RotateCcw, startRound)}
+			{/if}
+			{#if phase !== 'setup' && phase !== 'final'}
+				{@render confirmButton('setup', 'Abbrechen', Settings2, backToSetup)}
+			{/if}
 			<button
 				type="button"
 				onclick={() => (soundEnabled = !soundEnabled)}
-				class="inline-flex items-center justify-center h-9 w-9 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+				class="{headerButton} border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
 				title={soundEnabled ? 'Ton ausschalten' : 'Ton einschalten'}
 			>
-				{#if soundEnabled}
-					<Volume2 class="h-4 w-4" />
-				{:else}
-					<VolumeX class="h-4 w-4 text-slate-400" />
-				{/if}
+				{#if soundEnabled}<Volume2 class="h-5 w-4" />{:else}<VolumeX class="h-5 w-4 text-slate-400" />{/if}
 			</button>
-
 			<button
 				type="button"
 				onclick={toggleFullscreen}
-				class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+				class="{headerButton} border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
 				title={isFullscreen ? 'Vollbild beenden' : 'Whiteboard-Vollbild'}
 			>
-				{#if isFullscreen}
-					<Minimize2 class="h-4 w-4" />
-					<span class="hidden sm:inline">Beenden</span>
-				{:else}
-					<Maximize2 class="h-4 w-4" />
-					<span class="hidden sm:inline">Vollbild</span>
-				{/if}
+				{#if isFullscreen}<Minimize2 class="h-5 w-4" />{:else}<Maximize2 class="h-5 w-4" />{/if}
+				<span class="hidden md:inline">{isFullscreen ? 'Beenden' : 'Vollbild'}</span>
 			</button>
 		</div>
 	</header>
 
-	<!-- SETUP-ANSICHT -->
+	{#if phase !== 'playing'}<Snow />{/if}
+
 	{#if phase === 'setup'}
-		<div class="flex-1 flex items-center justify-center overflow-y-auto py-4">
-			<div class="w-full max-w-3xl rounded-2xl border border-slate-200 bg-white shadow-lg p-6 sm:p-8 space-y-6">
+		<div class="relative flex-1 flex overflow-y-auto py-4">
+			<div class="m-auto w-full max-w-3xl rounded-2xl border border-slate-200 bg-white shadow-lg p-6 sm:p-8 space-y-6">
 				<div class="text-center space-y-1.5">
-					<h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900">
-						Wer findet die Punkte am schnellsten?
-					</h1>
+					<h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight">Das große Weihnachts-Duell</h1>
 					<p class="text-slate-500 text-sm sm:text-base">
-						Zwei Koordinatensysteme (−5 bis +5) nebeneinander für das interaktive Whiteboard. Beide Teams können gleichzeitig tippen!
+						Zwei Teams, vier Mathe-Runden, ein Whiteboard. Am Ende gewinnt das Team mit den meisten Punkten.
 					</p>
 				</div>
 
@@ -624,18 +341,40 @@
 					</div>
 				</div>
 
+				<!-- Rundenauswahl -->
+				<div class="space-y-2">
+					<span class="text-sm font-semibold text-slate-700 block">Runden</span>
+					<div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+						{#each ROUNDS as round, i}
+							{@const on = selected[i]}
+							{@const Icon = round.icon}
+							<button
+								type="button"
+								aria-pressed={on}
+								onclick={() => toggleRound(i)}
+								class="rounded-xl border-2 p-3 text-left transition-all cursor-pointer {on
+									? 'border-slate-900 bg-slate-900/5 text-slate-900'
+									: 'border-slate-200 text-slate-400 hover:bg-slate-50'}"
+							>
+								<Icon class="h-5 w-5 mb-1" />
+								<div class="text-sm font-semibold">{round.title}</div>
+							</button>
+						{/each}
+					</div>
+				</div>
+
 				<!-- Zielpunktzahl -->
 				<div class="space-y-2">
 					<div class="flex items-center justify-between">
-						<span class="text-sm font-semibold text-slate-700">Punkte bis zum Sieg</span>
-						<span class="text-sm font-bold text-slate-900">{targetScore} Punkte</span>
+						<span class="text-sm font-semibold text-slate-700">Punkte pro Runde</span>
+						<span class="text-sm font-bold text-slate-900">{settings.targetScore} Punkte</span>
 					</div>
 					<div class="grid grid-cols-5 gap-2">
 						{#each [5, 10, 15, 20, 25] as preset}
 							<button
 								type="button"
-								onclick={() => (targetScore = preset)}
-								class="rounded-xl border py-2.5 text-base font-bold transition-all cursor-pointer {targetScore === preset
+								onclick={() => (settings.targetScore = preset)}
+								class="rounded-xl border py-2.5 text-base font-bold transition-all cursor-pointer {settings.targetScore === preset
 									? 'border-slate-900 bg-slate-900 text-white shadow-sm'
 									: 'border-slate-200 bg-white text-slate-800 hover:bg-slate-100'}"
 							>
@@ -645,14 +384,19 @@
 					</div>
 				</div>
 
+				<details class="rounded-xl border border-slate-200 p-4">
+					<summary class="cursor-pointer text-sm font-semibold text-slate-700">
+						Weitere Einstellungen für die Tipp-Runden (1 und 2)
+					</summary>
+					<div class="pt-4 space-y-6">
 				<!-- Spielmodus -->
 				<div class="space-y-2">
 					<span class="text-sm font-semibold text-slate-700 block">Spielmodus</span>
 					<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 						<button
 							type="button"
-							onclick={() => (gameMode = 'independent')}
-							class="flex items-start gap-3 rounded-xl border-2 p-3.5 text-left transition-all cursor-pointer {gameMode === 'independent'
+							onclick={() => (settings.gameMode = 'independent')}
+							class="flex items-start gap-3 rounded-xl border-2 p-3.5 text-left transition-all cursor-pointer {settings.gameMode === 'independent'
 								? 'border-slate-900 bg-slate-900/5'
 								: 'border-slate-200 hover:bg-slate-50'}"
 						>
@@ -662,15 +406,15 @@
 							<div>
 								<div class="font-semibold text-sm text-slate-900">Eigenes Tempo (Multi-Touch)</div>
 								<div class="text-xs text-slate-500 mt-0.5">
-									Jedes Team bekommt eigene, unterschiedliche Punkte – kein Abgucken möglich!
+									Jedes Team bekommt eigene, unterschiedliche Aufgaben – kein Abgucken möglich!
 								</div>
 							</div>
 						</button>
 
 						<button
 							type="button"
-							onclick={() => (gameMode = 'shared')}
-							class="flex items-start gap-3 rounded-xl border-2 p-3.5 text-left transition-all cursor-pointer {gameMode === 'shared'
+							onclick={() => (settings.gameMode = 'shared')}
+							class="flex items-start gap-3 rounded-xl border-2 p-3.5 text-left transition-all cursor-pointer {settings.gameMode === 'shared'
 								? 'border-slate-900 bg-slate-900/5'
 								: 'border-slate-200 hover:bg-slate-50'}"
 						>
@@ -678,9 +422,9 @@
 								<Users class="h-5 w-5" />
 							</div>
 							<div>
-								<div class="font-semibold text-sm text-slate-900">Gemeinsamer Punkt</div>
+								<div class="font-semibold text-sm text-slate-900">Gemeinsame Aufgabe</div>
 								<div class="text-xs text-slate-500 mt-0.5">
-									Beide suchen denselben Punkt – wer zuerst richtig tippt, holt den Punkt!
+									Beide suchen dasselbe – wer zuerst richtig tippt, holt den Punkt!
 								</div>
 							</div>
 						</button>
@@ -699,8 +443,8 @@
 							] as opt}
 								<button
 									type="button"
-									onclick={() => (halfFrequency = opt.id as HalfFrequency)}
-									class="rounded-lg border py-2 text-sm font-semibold transition-all cursor-pointer {halfFrequency === opt.id
+									onclick={() => (settings.halfFrequency = opt.id as HalfFrequency)}
+									class="rounded-lg border py-2 text-sm font-semibold transition-all cursor-pointer {settings.halfFrequency === opt.id
 										? 'border-slate-900 bg-slate-900 text-white'
 										: 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'}"
 								>
@@ -720,8 +464,8 @@
 							] as opt}
 								<button
 									type="button"
-									onclick={() => (penaltySeconds = opt.val)}
-									class="rounded-lg border py-2 text-sm font-semibold transition-all cursor-pointer {penaltySeconds === opt.val
+									onclick={() => (settings.penaltySeconds = opt.val)}
+									class="rounded-lg border py-2 text-sm font-semibold transition-all cursor-pointer {settings.penaltySeconds === opt.val
 										? 'border-slate-900 bg-slate-900 text-white'
 										: 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'}"
 								>
@@ -740,436 +484,110 @@
 					</div>
 					<input
 						type="checkbox"
-						bind:checked={deductPointOnMiss}
+						bind:checked={settings.deductPointOnMiss}
 						class="h-5 w-5 rounded border-slate-300 accent-slate-900 shrink-0"
 					/>
 				</label>
+					</div>
+				</details>
 
-				<!-- Start-Button -->
-				<div class="pt-1">
-					<button
-						type="button"
-						onclick={startGame}
-						class="w-full h-14 inline-flex items-center justify-center gap-2.5 rounded-xl bg-slate-900 text-white text-lg font-bold shadow-md hover:bg-slate-800 active:scale-[0.99] transition cursor-pointer"
-					>
-						<Play class="h-5 w-5 fill-current" />
-						Spiel starten
-					</button>
-				</div>
+				<button type="button" onclick={startMatch} class={primaryButton}>
+					<Play class="h-5 w-5 fill-current" />
+					Wettkampf starten
+				</button>
 			</div>
 		</div>
-
-	<!-- SPIELFELD -->
-	{:else}
-		<div class="relative flex-1 flex flex-col min-h-0 pt-3 gap-3">
-			{#if gameMode === 'shared'}
-				{@const sharedPoint = getCurrentPoint(0)}
-				<div class="flex items-center justify-center shrink-0">
-					<div class="rounded-2xl border-2 border-slate-900/20 bg-white shadow-md px-6 py-2.5 flex items-center gap-4">
-						<span class="text-xs sm:text-sm font-semibold uppercase tracking-wider text-slate-500">
-							Gesuchter Punkt:
-						</span>
-						{#if sharedPoint}
-							<span class="text-3xl sm:text-4xl font-black tracking-tight tabular-nums text-slate-900">
-								{formatPoint(sharedPoint)}
-							</span>
-						{/if}
-					</div>
+	{:else if phase === 'intro'}
+		{@const Icon = round.icon}
+		<div class="relative flex-1 flex overflow-y-auto py-4">
+			<div class="m-auto w-full max-w-3xl rounded-2xl border border-slate-200 bg-white shadow-lg p-6 sm:p-10 space-y-6">
+				<div class="text-center space-y-3">
+					<Icon class="h-14 w-14 mx-auto" />
+					<div class="font-semibold text-slate-500">Runde {roundPos + 1} von {playlist.length}</div>
+					<h1 class="text-4xl sm:text-5xl font-black tracking-tight">{round.title}</h1>
 				</div>
-			{/if}
-
-			<div class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-3 sm:gap-5 min-h-0">
-				{#each [0, 1] as teamIdx (teamIdx)}
-					{@const idx = teamIdx as 0 | 1}
-					{@const team = teams[idx]}
-					{@const theme = teamThemes[idx]}
-					{@const currentPoint = getCurrentPoint(idx)}
-					{@const lockRemainingMs = Math.max(0, team.lockedUntil - nowMs)}
-					{@const isLocked = lockRemainingMs > 0}
-					{@const progressPct = Math.min(100, (team.score / targetScore) * 100)}
-
-					<div class="flex flex-col rounded-2xl border-2 {theme.borderClass} bg-white shadow-sm overflow-hidden min-h-0">
-						<!-- Team-Header -->
-						<div class="shrink-0 p-3 sm:px-4 sm:py-3 border-b border-slate-200 space-y-2">
-							<div class="flex items-center justify-between gap-3">
-								<div class="flex items-center gap-2.5 min-w-0">
-									<span class="inline-flex items-center justify-center rounded-xl px-3 py-1 text-sm sm:text-base font-bold truncate {theme.headerBg}">
-										{team.name}
-									</span>
-									{#if team.attempts > 0}
-										<span class="hidden sm:inline text-xs font-medium text-slate-500">
-											{accuracy(team)}% Treffer
-										</span>
-									{/if}
-								</div>
-
-								<div class="flex items-baseline gap-1 shrink-0">
-									<span class="text-3xl sm:text-4xl font-black tabular-nums {theme.textAccent}">
-										{team.score}
-									</span>
-									<span class="text-base sm:text-lg font-semibold text-slate-400">
-										/ {targetScore}
-									</span>
-								</div>
-							</div>
-
-							<!-- Fortschrittsbalken -->
-							<div class="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden">
-								<div
-									class="h-full rounded-full transition-all duration-300 {theme.progressBg}"
-									style="width: {progressPct}%"
-								></div>
-							</div>
-
-							<!-- Zielpunkt pro Team -->
-							{#if gameMode === 'independent'}
-								<div class="flex items-center justify-between rounded-xl border px-4 py-2 {theme.badgeBg}">
-									<span class="text-xs sm:text-sm font-semibold uppercase tracking-wider text-slate-500">
-										Finde:
-									</span>
-									{#if currentPoint}
-										<span class="text-3xl sm:text-4xl font-black tracking-tight tabular-nums text-slate-900">
-											{formatPoint(currentPoint)}
-										</span>
-									{/if}
-									<span class="w-12 text-right text-xs font-medium">
-										{#if currentPoint && (!Number.isInteger(currentPoint.x) || !Number.isInteger(currentPoint.y))}
-											<span class="rounded bg-amber-500/20 text-amber-800 px-1.5 py-0.5 font-bold">
-												,5
-											</span>
-										{/if}
-									</span>
-								</div>
-							{/if}
-						</div>
-
-						<!-- Koordinatensystem -->
-						<div class="relative flex-1 flex items-center justify-center p-2 sm:p-3 min-h-0 bg-white">
-							<svg
-								viewBox="0 0 {SVG_SIZE} {SVG_SIZE}"
-								class="w-full h-full max-w-[min(100%,66vh)] max-h-full aspect-square touch-none cursor-crosshair select-none"
-								role="application"
-								aria-label="Koordinatensystem für {team.name}"
-								onpointerdown={(e) => handleBoardPointerDown(idx, e)}
-							>
-								<defs>
-									<pattern
-										id="grid-paper-{idx}"
-										x={coordToSvgX(0)}
-										y={coordToSvgY(0)}
-										width={UNIT / 2}
-										height={UNIT / 2}
-										patternUnits="userSpaceOnUse"
-									>
-										<path
-											d="M {UNIT / 2} 0 L 0 0 0 {UNIT / 2}"
-											fill="none"
-											stroke="#cbd5e1"
-											stroke-width="1"
-										/>
-									</pattern>
-									<marker
-										id="arrow-x-{idx}"
-										viewBox="0 0 10 10"
-										refX="8"
-										refY="5"
-										markerWidth="7"
-										markerHeight="7"
-										orient="auto"
-									>
-										<path d="M 0 1 L 10 5 L 0 9 z" fill="#1e293b" />
-									</marker>
-									<marker
-										id="arrow-y-{idx}"
-										viewBox="0 0 10 10"
-										refX="8"
-										refY="5"
-										markerWidth="7"
-										markerHeight="7"
-										orient="auto"
-									>
-										<path d="M 0 1 L 10 5 L 0 9 z" fill="#1e293b" />
-									</marker>
-								</defs>
-
-								<!-- Echtes Kästchenpapier über die gesamte Fläche (1 Kästchen = 0,5 Einheiten) -->
-								<rect x="0" y="0" width={SVG_SIZE} height={SVG_SIZE} fill="#ffffff" />
-								<rect x="0" y="0" width={SVG_SIZE} height={SVG_SIZE} fill="url(#grid-paper-{idx})" />
-
-								<!-- x-Achse -->
-								<line
-									x1={PAD - 12}
-									y1={coordToSvgY(0)}
-									x2={PAD + PLOT_SIZE + 18}
-									y2={coordToSvgY(0)}
-									stroke="#1e293b"
-									stroke-width="2.5"
-									marker-end="url(#arrow-x-{idx})"
-								/>
-
-								<!-- y-Achse -->
-								<line
-									x1={coordToSvgX(0)}
-									y1={PAD + PLOT_SIZE + 12}
-									x2={coordToSvgX(0)}
-									y2={PAD - 18}
-									stroke="#1e293b"
-									stroke-width="2.5"
-									marker-end="url(#arrow-y-{idx})"
-								/>
-
-								<!-- Achsenbeschriftungen -->
-								<text
-									x={PAD + PLOT_SIZE + 20}
-									y={coordToSvgY(0) + 22}
-									fill="#0f172a"
-									font-size="18"
-									font-weight="700"
-									font-style="italic"
-									text-anchor="end"
-								>
-									x
-								</text>
-								<text
-									x={coordToSvgX(0) + 14}
-									y={PAD - 12}
-									fill="#0f172a"
-									font-size="18"
-									font-weight="700"
-									font-style="italic"
-									text-anchor="start"
-								>
-									y
-								</text>
-
-								<!-- Achsen-Ticks & Zahlen -->
-								{#each INTEGER_TICKS as tick}
-									{#if tick !== 0}
-										<line
-											x1={coordToSvgX(tick)}
-											y1={coordToSvgY(0) - 5}
-											x2={coordToSvgX(tick)}
-											y2={coordToSvgY(0) + 5}
-											stroke="#1e293b"
-											stroke-width="2"
-										/>
-										<text
-											x={coordToSvgX(tick)}
-											y={coordToSvgY(0) + 21}
-											fill="#334155"
-											font-size="14"
-											font-weight="600"
-											text-anchor="middle"
-										>
-											{tick < 0 ? `−${Math.abs(tick)}` : tick}
-										</text>
-
-										<line
-											x1={coordToSvgX(0) - 5}
-											y1={coordToSvgY(tick)}
-											x2={coordToSvgX(0) + 5}
-											y2={coordToSvgY(tick)}
-											stroke="#1e293b"
-											stroke-width="2"
-										/>
-										<text
-											x={coordToSvgX(0) - 11}
-											y={coordToSvgY(tick) + 5}
-											fill="#334155"
-											font-size="14"
-											font-weight="600"
-											text-anchor="end"
-										>
-											{tick < 0 ? `−${Math.abs(tick)}` : tick}
-										</text>
-									{/if}
-								{/each}
-
-								<!-- Ursprung -->
-								<text
-									x={coordToSvgX(0) - 10}
-									y={coordToSvgY(0) + 20}
-									fill="#475569"
-									font-size="13"
-									font-weight="600"
-									text-anchor="end"
-								>
-									0
-								</text>
-
-								<!-- Spuren letzter Treffer -->
-								{#each team.recentHits as hit (hit.id)}
-									<circle
-										cx={coordToSvgX(hit.x)}
-										cy={coordToSvgY(hit.y)}
-										r="5"
-										fill={theme.accent}
-										opacity="0.22"
-									/>
-								{/each}
-
-								<!-- Klick-Feedback -->
-								{#if team.feedback}
-									{@const fb = team.feedback}
-									{#if fb.correct}
-										<g class="pointer-events-none">
-											<circle
-												cx={coordToSvgX(fb.x)}
-												cy={coordToSvgY(fb.y)}
-												r="18"
-												fill="#22c55e"
-												opacity="0.22"
-											/>
-											<circle
-												cx={coordToSvgX(fb.x)}
-												cy={coordToSvgY(fb.y)}
-												r="9"
-												fill="#16a34a"
-												stroke="#ffffff"
-												stroke-width="2.5"
-											/>
-											<text
-												x={coordToSvgX(fb.x)}
-												y={coordToSvgY(fb.y) - 16}
-												text-anchor="middle"
-												fill="#16a34a"
-												font-size="18"
-												font-weight="900"
-											>
-												+1
-											</text>
-										</g>
-									{:else}
-										{@const fx = coordToSvgX(fb.x)}
-										{@const fy = coordToSvgY(fb.y)}
-										<g class="pointer-events-none">
-											<circle cx={fx} cy={fy} r="14" fill="#ef4444" opacity="0.18" />
-											<line
-												x1={fx - 8}
-												y1={fy - 8}
-												x2={fx + 8}
-												y2={fy + 8}
-												stroke="#dc2626"
-												stroke-width="3.5"
-												stroke-linecap="round"
-											/>
-											<line
-												x1={fx + 8}
-												y1={fy - 8}
-												x2={fx - 8}
-												y2={fy + 8}
-												stroke="#dc2626"
-												stroke-width="3.5"
-												stroke-linecap="round"
-											/>
-											<rect
-												x={Math.min(SVG_SIZE - 130, Math.max(10, fx - 60))}
-												y={fy > 70 ? fy - 42 : fy + 16}
-												width={fb.deducted ? 124 : 100}
-												height="24"
-												rx="6"
-												fill="#dc2626"
-											/>
-											<text
-												x={Math.min(SVG_SIZE - 130, Math.max(10, fx - 60)) + (fb.deducted ? 62 : 50)}
-												y={fy > 70 ? fy - 26 : fy + 32}
-												text-anchor="middle"
-												fill="#ffffff"
-												font-size="13"
-												font-weight="700"
-											>
-												({formatCoord(fb.snappedX)} | {formatCoord(fb.snappedY)}){fb.deducted ? ' −1' : ''}
-											</text>
-										</g>
-									{/if}
-								{/if}
-							</svg>
-
-							{#if isLocked}
-								<div class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-red-600 text-white px-4 py-1.5 text-sm font-bold shadow-lg flex items-center gap-1.5">
-									<X class="h-4 w-4" />
-									<span>Kurz gesperrt ({(lockRemainingMs / 1000).toFixed(1).replace('.', ',')} s)</span>
-								</div>
-							{:else if team.feedback?.correct}
-								<div class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-green-600 text-white px-4 py-1.5 text-sm font-bold shadow-lg flex items-center gap-1.5">
-									<Check class="h-4 w-4" />
-									<span>Richtig!</span>
-								</div>
-							{/if}
-						</div>
-					</div>
-				{/each}
+				<ul class="list-disc pl-6 space-y-2 text-lg sm:text-xl text-slate-700">
+					{#each round.rules as rule}<li>{rule}</li>{/each}
+					{#if (round.kind === 'coord' || round.kind === 'line') && settings.deductPointOnMiss}
+						<li>Vorsicht: Ein falscher Tipp kostet einen Punkt.</li>
+					{/if}
+					<li>
+						Die Runde endet, sobald ein Team {settings.targetScore} Punkte hat. Das andere Team behält seine Punkte.
+					</li>
+				</ul>
+				<button type="button" onclick={startRound} class={primaryButton}>
+					<Play class="h-5 w-5 fill-current" />
+					Runde {roundPos + 1} starten
+				</button>
 			</div>
-
-			<!-- COUNTDOWN OVERLAY -->
-			{#if phase === 'countdown'}
-				<div class="absolute inset-0 z-20 flex items-center justify-center bg-slate-50/85 backdrop-blur-sm rounded-2xl">
-					<div class="text-center space-y-3">
-						<div class="text-sm sm:text-base font-semibold uppercase tracking-widest text-slate-500">
-							Macht euch bereit!
-						</div>
-						<div class="text-8xl sm:text-9xl font-black text-slate-900 tabular-nums animate-pulse">
-							{countdownValue}
-						</div>
-					</div>
-				</div>
+		</div>
+	{:else if phase === 'countdown'}
+		<div class="relative flex-1 flex flex-col items-center justify-center gap-3">
+			<div class="text-lg font-semibold text-slate-500">Macht euch bereit!</div>
+			<div class="text-9xl font-black tabular-nums animate-pulse">{countdownValue}</div>
+		</div>
+	{:else if phase === 'playing'}
+		<main class="flex-1 flex flex-col min-h-0 pt-3 gap-3">
+			{#if round.kind === 'coord' || round.kind === 'line'}
+				<TapRound bind:this={activeRound} kind={round.kind} {teamNames} {settings} onfinish={finishRound} />
+			{:else}
+				<QuizRound bind:this={activeRound} kind={round.kind} {teamNames} {settings} onfinish={finishRound} />
 			{/if}
+		</main>
+	{:else}
+		{@const final = phase === 'final'}
+		{@const last = results[results.length - 1]}
+		{@const win = leader(final ? totals : last.scores)}
+		<div class="relative flex-1 flex overflow-y-auto py-4">
+			<div class="m-auto w-full max-w-2xl rounded-3xl border-2 {win === null ? 'border-slate-300' : TEAM_THEMES[win].borderClass} bg-white shadow-xl p-6 sm:p-8 space-y-5">
+				<div class="text-center space-y-2">
+					<div class="inline-flex h-16 w-16 items-center justify-center rounded-2xl {win === null ? 'bg-slate-700 text-white' : TEAM_THEMES[win].headerBg}">
+						<Trophy class="h-9 w-9" />
+					</div>
+					<div class="font-semibold text-slate-500">
+						{final ? 'Endstand' : `Runde ${roundPos + 1}: ${round.title}`}
+					</div>
+					<h2 class="text-3xl sm:text-5xl font-black {win === null ? '' : TEAM_THEMES[win].textAccent}">
+						{#if win === null}
+							Unentschieden!
+						{:else}
+							{teamNames[win]} gewinnt{final ? ' das Weihnachts-Duell!' : ' die Runde!'}
+						{/if}
+					</h2>
+				</div>
 
-			<!-- SIEGES-OVERLAY -->
-			{#if phase === 'finished' && winner !== null}
-				{@const winTeam = teams[winner]}
-				{@const winTheme = teamThemes[winner]}
-				<div class="absolute inset-0 z-30 flex items-center justify-center bg-slate-900/40 backdrop-blur-md rounded-2xl p-4">
-					<div class="w-full max-w-xl rounded-3xl border-2 {winTheme.borderClass} bg-white shadow-2xl p-6 sm:p-8 text-center space-y-6">
-						<div class="inline-flex h-16 w-16 items-center justify-center rounded-2xl {winTheme.headerBg} shadow-lg mx-auto">
-							<Trophy class="h-9 w-9" />
-						</div>
-
-						<div class="space-y-1">
-							<div class="text-sm font-bold uppercase tracking-widest text-slate-500">
-								Gewinner
+				{#if !final}
+					<div class="grid grid-cols-2 gap-3">
+						{#each TEAM_INDICES as i}
+							<div class="rounded-2xl border p-4 {TEAM_THEMES[i].badgeBg}">
+								<div class="font-bold text-sm truncate {TEAM_THEMES[i].textAccent}">{teamNames[i]}</div>
+								<div class="text-3xl font-black tabular-nums">+{last.scores[i]}</div>
+								{#each last.details[i] as line}<div class="text-sm text-slate-600">{line}</div>{/each}
 							</div>
-							<h2 class="text-3xl sm:text-4xl font-black {winTheme.textAccent}">
-								{winTeam.name} gewinnt!
-							</h2>
-						</div>
-
-						<div class="grid grid-cols-2 gap-3 text-left">
-							{#each [0, 1] as tIdx}
-								{@const t = teams[tIdx]}
-								{@const th = teamThemes[tIdx]}
-								<div class="rounded-2xl border p-4 space-y-2 {winner === tIdx ? th.badgeBg : 'bg-slate-50 border-slate-200'}">
-									<div class="font-bold text-sm truncate {th.textAccent}">{t.name}</div>
-									<div class="text-3xl font-black tabular-nums text-slate-900">{t.score} Pkt.</div>
-									<div class="text-xs text-slate-500 space-y-0.5">
-										<div>Trefferquote: <span class="font-semibold text-slate-900">{accuracy(t)}%</span></div>
-										<div>Ø Zeit/Punkt: <span class="font-semibold text-slate-900">{avgSeconds(t)}</span></div>
-									</div>
-								</div>
-							{/each}
-						</div>
-
-						<div class="flex flex-col sm:flex-row gap-3 pt-1">
-							<button
-								type="button"
-								onclick={startGame}
-								class="flex-1 h-12 inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 text-white text-base font-bold hover:bg-slate-800 transition cursor-pointer"
-							>
-								<RotateCcw class="h-5 w-5" />
-								Nochmal spielen
-							</button>
-							<button
-								type="button"
-								onclick={backToSetup}
-								class="flex-1 h-12 inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-base font-semibold hover:bg-slate-100 transition cursor-pointer"
-							>
-								<Settings2 class="h-5 w-5" />
-								Einstellungen
-							</button>
-						</div>
+						{/each}
 					</div>
-				</div>
-			{/if}
+				{/if}
+
+				{@render scoreTable()}
+
+				{#if final}
+					<div class="flex flex-col sm:flex-row gap-3">
+						<button type="button" onclick={startMatch} class={primaryButton}>
+							<RotateCcw class="h-5 w-5" />
+							Nochmal spielen
+						</button>
+						<button type="button" onclick={backToSetup} class="w-full h-14 inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white text-lg font-semibold hover:bg-slate-100 transition cursor-pointer">
+							<Settings2 class="h-5 w-5" />
+							Einstellungen
+						</button>
+					</div>
+				{:else}
+					<button type="button" onclick={nextStep} class={primaryButton}>
+						{isLastRound ? 'Zum Endstand' : `Weiter zu Runde ${roundPos + 2}`}
+						<ChevronRight class="h-5 w-5" />
+					</button>
+				{/if}
+			</div>
 		</div>
 	{/if}
 </div>
